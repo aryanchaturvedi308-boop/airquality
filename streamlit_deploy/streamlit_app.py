@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 import os
 import urllib.parse
 import urllib.request
@@ -47,16 +48,36 @@ def badge(cat):
 @st.cache_data(ttl=600, show_spinner="Fetching live air quality...")
 def fetch_live():
     rows, errors = [], []
+
+    def get(params):
+        url = API + "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={"User-Agent": "airwatch-student-project/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+
     for city, (lat, lon) in CITIES.items():
-        q = urllib.parse.urlencode({"latitude": lat, "longitude": lon,
-                                    "current": "pm2_5,pm10,us_aqi", "timezone": "GMT"})
+        base = {"latitude": lat, "longitude": lon, "current": "pm2_5,pm10,us_aqi", "timezone": "GMT"}
         try:
-            req = urllib.request.Request(API + "?" + q,
-                                         headers={"User-Agent": "airwatch-student-project/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                cur = json.load(r)["current"]
-            rows.append({"city": city, "pm25": cur.get("pm2_5"), "pm10": cur.get("pm10"),
-                         "us_aqi": cur.get("us_aqi"), "time": cur.get("time")})
+            try:
+                data = get(dict(base, hourly="pm2_5,pm10", past_days=1, forecast_days=1))
+            except Exception:
+                data = get(base)
+            cur = data["current"]
+            cur_dt = datetime.strptime(cur["time"], "%Y-%m-%dT%H:%M")
+            pts = {}
+            h = data.get("hourly") or {}
+            for t, a, b in zip(h.get("time", []), h.get("pm2_5", []), h.get("pm10", [])):
+                dt = datetime.strptime(t, "%Y-%m-%dT%H:%M")
+                if cur_dt - timedelta(hours=3) <= dt <= cur_dt and a is not None and b is not None:
+                    pts[dt] = (a, b)
+            if cur.get("pm2_5") is not None and cur.get("pm10") is not None:
+                pts[cur_dt] = (cur["pm2_5"], cur["pm10"])
+            if not pts:
+                raise ValueError("no PM values returned")
+            v = list(pts.values())
+            rows.append({"city": city, "pm25": sum(x[0] for x in v) / len(v),
+                         "pm10": sum(x[1] for x in v) / len(v), "n": len(v),
+                         "us_aqi": cur.get("us_aqi"), "time": cur["time"]})
         except Exception as e:
             errors.append("%s: %s" % (city, e))
     return rows, errors
@@ -93,47 +114,93 @@ def load_forecast():
         return json.load(f)
 
 
+AQI_BP = {
+    "PM2.5": [(0, 30, 0, 50), (30, 60, 50, 100), (60, 90, 100, 200), (90, 120, 200, 300), (120, 250, 300, 400), (250, 380, 400, 500)],
+    "PM10": [(0, 50, 0, 50), (50, 100, 50, 100), (100, 250, 100, 200), (250, 350, 200, 300), (350, 430, 300, 400), (430, 510, 400, 500)],
+}
+
+
+def sub_index(param, v):
+    for lo, hi, ilo, ihi in AQI_BP[param]:
+        if v <= hi:
+            return ilo + (v - lo) / (hi - lo) * (ihi - ilo)
+    return 500.0
+
+
+def aqi_category(a):
+    for limit, name in zip([50, 100, 200, 300, 400], NAMES):
+        if a <= limit:
+            return name
+    return "Severe"
+
+
+def city_aqi(r):
+    subs = [("PM2.5", sub_index("PM2.5", r["pm25"])), ("PM10", sub_index("PM10", r["pm10"]))]
+    return max(subs, key=lambda t: t[1])
+
+
+def pm_card(col, label, value, param):
+    cat = category(param, value)
+    with col.container(border=True):
+        st.markdown("**%s**" % label)
+        st.metric(label, "%.1f µg/m³" % value, label_visibility="collapsed")
+        st.markdown(badge(cat), unsafe_allow_html=True)
+        st.progress(min(value / LIMITS[param][-1], 1.0))
+
+
 def live_tab():
     st.subheader("Live air quality")
-    st.caption("Current modelled estimates (Copernicus CAMS via Open-Meteo), refreshed about every 10 minutes. "
-               "They are model estimates on a coarse grid, not ground-station readings, so they can differ "
-               "from CPCB monitors. Categories follow CPCB PM2.5 concentration bands (indicative); "
+    st.caption("Modelled estimates (Copernicus CAMS via Open-Meteo), refreshed about every 10 minutes and averaged "
+               "over a 3-hour window. They are model estimates on a coarse grid, not ground-station readings, so "
+               "they can differ from CPCB monitors. AQI (CPCB) is computed here from PM2.5 and PM10 using CPCB "
+               "breakpoints; it is approximate, because the official AQI uses 24-hour averages and more pollutants. "
                "US AQI is the US scale as provided by the source.")
     rows, errors = fetch_live()
-    rows = [r for r in rows if r["pm25"] is not None]
+    rows = {r["city"]: r for r in rows}
     if not rows:
         st.error("Could not reach the live data source. " + "; ".join(errors)[:200])
         return
-    top = max(rows, key=lambda r: r["pm25"])
-    avg = sum(r["pm25"] for r in rows) / len(rows)
+    city = st.selectbox("Select a city", [c for c in CITIES if c in rows], key="live_city")
+    r = rows[city]
+    driver, aqi = city_aqi(r)
+    cat = aqi_category(aqi)
     c1, c2, c3 = st.columns(3)
-    c1.metric("Cities monitored", len(rows))
-    c2.metric("Highest PM2.5 (%s)" % top["city"], "%.0f µg/m³" % top["pm25"])
-    c3.metric("Average PM2.5", "%.0f µg/m³" % avg)
-    cols = st.columns(3)
-    for i, r in enumerate(sorted(rows, key=lambda r: -r["pm25"])):
-        cat = category("PM2.5", r["pm25"])
-        with cols[i % 3].container(border=True):
-            st.markdown("**%s** &nbsp; %s" % (r["city"], badge(cat)), unsafe_allow_html=True)
-            st.metric("PM2.5 (µg/m³)", "%.0f" % r["pm25"])
-            extra = []
-            if r["pm10"] is not None:
-                extra.append("PM10 %.0f µg/m³ (%s)" % (r["pm10"], category("PM10", r["pm10"])))
-            if r["us_aqi"] is not None:
-                extra.append("US AQI %.0f" % r["us_aqi"])
-            if extra:
-                st.caption(" · ".join(extra))
-            st.caption(ADVICE[cat])
-    df = pd.DataFrame([{"City": r["city"], "PM2.5": r["pm25"], "Category": category("PM2.5", r["pm25"])}
-                       for r in rows])
-    chart = alt.Chart(df).mark_bar().encode(
-        x=alt.X("PM2.5:Q", title="PM2.5 (µg/m³)"),
-        y=alt.Y("City:N", sort="-x", title=None),
-        color=alt.Color("Category:N", scale=CAT_SCALE, legend=alt.Legend(title="CPCB category")),
-        tooltip=["City", alt.Tooltip("PM2.5:Q", format=".0f"), "Category"],
-    ).properties(width="container", height=220)
-    st.altair_chart(chart)
-    st.caption("Data time (UTC): %s" % max(r["time"] for r in rows if r["time"]))
+    with c1.container(border=True):
+        st.markdown("**AQI (CPCB, approx.)**")
+        st.metric("AQI", "%.0f" % aqi, label_visibility="collapsed")
+        st.markdown(badge(cat), unsafe_allow_html=True)
+        st.progress(min(aqi / 500.0, 1.0))
+    pm_card(c2, "PM10", r["pm10"], "PM10")
+    pm_card(c3, "PM2.5", r["pm25"], "PM2.5")
+    extra = "Main pollutant: %s · %d readings in window · data time (UTC) %s" % (driver, r["n"], r["time"])
+    if r["us_aqi"] is not None:
+        extra += " · US AQI %.0f (current, source scale)" % r["us_aqi"]
+    st.caption(extra)
+    st.info(ADVICE[cat])
+    with st.expander("Compare all cities"):
+        table = pd.DataFrame([{"City": c, "AQI (approx.)": round(city_aqi(x)[1]),
+                               "PM2.5 (µg/m³)": round(x["pm25"], 1), "PM10 (µg/m³)": round(x["pm10"], 1)}
+                              for c, x in rows.items()]).sort_values("AQI (approx.)", ascending=False)
+        st.table(table.set_index("City"))
+
+
+def components_table():
+    st.subheader("Components and where they run")
+    df = pd.DataFrame([
+        ["Open-Meteo feed", "Fetches PM2.5 and PM10 model estimates for six North Indian cities every 10 minutes", "Hosted app and local pipeline"],
+        ["Message queue (SQS API)", "Buffers readings so none are lost while they are processed", "Local, moto simulator"],
+        ["Handler (Lambda-style function)", "Validates each reading, stores it, recomputes the 3-hour average, regenerates the page", "Local, moto simulator"],
+        ["DynamoDB tables", "Two tables: raw measurements, and the latest 3-hour aggregation per city and pollutant", "Local, moto simulator"],
+        ["Object storage (S3 API)", "Holds the generated static HTML page", "Local, moto simulator"],
+        ["MapReduce job", "Computes monthly averages from the Kaggle dataset", "Local batch; output file in the repository"],
+        ["Forecast model", "Seasonal regression fitted on 2017-2019, one model per city", "Local batch; output file in the repository"],
+        ["Dashboard", "Streamlit app (this page) and a Flask REST API in the repository", "Streamlit app: Streamlit Community Cloud. Flask API: local"],
+    ], columns=["Component", "Role", "Where it runs"])
+    st.table(df.set_index("Component"))
+    st.info("In this hosted app the live page reads the Open-Meteo feed directly, and the seasonal and forecast pages read "
+            "result files from the repository. The queue, handler, DynamoDB and S3 stages use the AWS service APIs on the "
+            "moto simulator and run locally, because the team's AWS account was blocked by an organisation policy. "
+            "No real AWS Lambda ran.")
 
 
 def uplift_table(df):
@@ -299,6 +366,7 @@ with t3:
     forecast_tab()
 with t4:
     about_tab()
+    components_table()
 st.caption("Live data: modelled estimates from Copernicus CAMS via Open-Meteo.com (CC BY 4.0). Historical data: "
            "Kaggle 'Air Quality Data in India (2015-2020)'. Pipeline code adapted from the open-source "
            "RushilDaya/airquality repository.")
